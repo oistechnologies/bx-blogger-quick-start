@@ -1,0 +1,195 @@
+# =============================================================================
+# bx-Blogger quick-start — deploy workflow
+#
+# Triggers:
+#   - push to main       → auto-deploy any config change
+#   - workflow_dispatch  → manual redeploy, optionally with a new RELEASE_TAG
+#                          (picks up a newer product image without a commit)
+#
+# Runner:
+#   This workflow targets a SELF-HOSTED GitHub Actions runner that lives on
+#   your Docker host. The label below is a placeholder — replace it with the
+#   label you registered when adding your runner to this repo. Settings →
+#   Actions → Runners → New self-hosted runner gives you the install
+#   commands. Add a recognizable label like `your-deploy-host-docker` so a
+#   second host (when you add one) can register with its own label without
+#   this workflow firing on the wrong box.
+#
+#   No GitHub-hosted runner? See "Deploying without a self-hosted runner"
+#   in README.md for an SSH-from-cloud-runner alternative.
+#
+# Deploy host requirements:
+#   - docker + docker compose v2 in PATH
+#   - the runner's user can run docker (member of the `docker` group, or root)
+#   - write access to the DEPLOY_DIR below
+#   - rsync installed
+#
+# Flow:
+#   1. Checkout this deploy repo into the runner's workspace.
+#   2. Resolve which RELEASE_TAG to deploy (workflow input > .env > 'latest').
+#   3. Verify .env exists on the deploy host (deploy fails fast if it doesn't).
+#   4. Rsync the checkout into DEPLOY_DIR, preserving .env + persistent data.
+#   5. `docker compose pull` the new product image.
+#   6. `docker compose up -d` with a health-wait loop.
+#   7. Run pending migrations (idempotent; cfmigrations only runs unapplied).
+#   8. Clear CBWIRE's compiled-template cache + fwreinit the app.
+#
+# Intentionally NOT doing (yet):
+#   - Pre-deploy DB backup. If the BackupDatabaseJob is on (BACKUP_S3_BUCKET
+#     set in your .env), nightly snapshots are already shipping off-host.
+#     For pre-deploy snapshots, add a step before "Pull new image" that
+#     dispatches the backup job synchronously.
+#   - Auto-rollback on failure. If the health check fails, the stack is
+#     left at the broken tag — re-run this workflow with `workflow_dispatch`
+#     and the previous RELEASE_TAG in the input field to recover.
+# =============================================================================
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Product image tag (e.g. v0.1.0, latest, sha-abc123). Blank = use the value from .env on the deploy host.'
+        required: false
+        default: ''
+
+concurrency:
+  # Never run two deploys in parallel — they race on docker-compose state.
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # >>> REPLACE `your-deploy-host-docker` WITH YOUR RUNNER'S LABEL <<<
+    runs-on: [self-hosted, your-deploy-host-docker]
+
+    env:
+      # >>> ADJUST DEPLOY_DIR TO MATCH WHERE THIS SITE LIVES ON YOUR HOST <<<
+      DEPLOY_DIR: /CONTAINERS/your-site
+
+      # Health endpoint — reached over the container network (no published
+      # port required). Tolerates a long initial boot: first-deploy against
+      # a fresh MySQL runs every migration in the product image (~50+ CREATE
+      # TABLEs + seeders). 300s gives a comfortable budget without masking
+      # a genuinely stuck boot.
+      HEALTH_URL: http://0.0.0.0:8080/__health
+      HEALTH_WAIT_SECS: 300
+
+    steps:
+      - name: Checkout deploy repo
+        uses: actions/checkout@v4
+
+      - name: Resolve RELEASE_TAG
+        id: tag
+        run: |
+          set -euo pipefail
+          INPUT_TAG="${{ inputs.release_tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            echo "Using workflow_dispatch input: $INPUT_TAG"
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          elif [ -f "$DEPLOY_DIR/.env" ] && grep -q '^RELEASE_TAG=' "$DEPLOY_DIR/.env"; then
+            SERVER_TAG="$(grep '^RELEASE_TAG=' "$DEPLOY_DIR/.env" | head -n1 | cut -d= -f2-)"
+            SERVER_TAG="${SERVER_TAG:-latest}"
+            echo "Using RELEASE_TAG from server .env: $SERVER_TAG"
+            echo "tag=$SERVER_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "No input + no .env — falling back to 'latest'"
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure deploy dir exists + .env present
+        run: |
+          set -euo pipefail
+          mkdir -p "$DEPLOY_DIR"
+          if [ ! -f "$DEPLOY_DIR/.env" ]; then
+            echo "::error::$DEPLOY_DIR/.env does not exist."
+            echo "::error::On first deploy: create $DEPLOY_DIR, copy .env.example to $DEPLOY_DIR/.env, fill in real values, then re-run this workflow."
+            exit 1
+          fi
+
+      - name: Sync repo into deploy dir (preserving .env + bind-mount data)
+        run: |
+          set -euo pipefail
+          # `media/` + `og/` are container-managed bind-mount targets when
+          # the cbfs `media` / `og` disks are Local-backed. The running
+          # container writes into them as the boxlang UID; without these
+          # excludes, `rsync --delete` would try to remove those container-
+          # owned files (they aren't in the source repo) and fail with
+          # Permission denied. Excluding leaves the persistent data in
+          # place across deploys.
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.env' \
+            --exclude='README.md' \
+            --exclude='.env.example' \
+            --exclude='/media/' \
+            --exclude='/og/' \
+            "$GITHUB_WORKSPACE/" "$DEPLOY_DIR/"
+
+      - name: Pull new image
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose pull
+
+      - name: Bring up the stack
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose up -d
+
+      - name: Wait for /__health
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          waited=0
+          while [ "$waited" -lt "$HEALTH_WAIT_SECS" ]; do
+            if RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose exec -T app curl -sf "$HEALTH_URL" > /dev/null 2>&1; then
+              echo "Healthy after ${waited}s"
+              RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose exec -T app curl -sS "$HEALTH_URL" || true
+              exit 0
+            fi
+            sleep 3
+            waited=$(( waited + 3 ))
+          done
+          echo "::error::Health check did not pass within ${HEALTH_WAIT_SECS}s. Inspect: docker compose logs app --tail=200"
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose logs --tail=50 app || true
+          exit 1
+
+      - name: Run pending migrations
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose exec -T app box migrate up
+
+      - name: Clear CBWIRE tmp cache + fwreinit
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          set -euo pipefail
+          # CBWIRE caches compiled single-file components in
+          # modules/cbwire/views/tmp/. When a new product image ships
+          # with updated wire templates, stale cache entries can linger
+          # (classic symptom: "method X does not exist" even though the
+          # method is in the source). Wipe the cache so first render
+          # recompiles fresh.
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose exec -T app rm -rf /app/modules/cbwire/views/tmp/
+
+          # fwreinit re-reads ColdBox config + flushes the page cache.
+          # APP_KEY is read from inside the container so the value never
+          # appears in the workflow logs.
+          RELEASE_TAG="${{ steps.tag.outputs.tag }}" docker compose exec -T app sh -c \
+            'curl -sS "http://0.0.0.0:8080?fwreinit=$APP_KEY" -o /dev/null -w "fwreinit %{http_code}\n"'
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "### Deploy summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Repo: \`${{ github.repository }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image tag: \`${{ steps.tag.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Triggered by: \`${{ github.event_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deploy dir: \`${{ env.DEPLOY_DIR }}\`" >> "$GITHUB_STEP_SUMMARY"

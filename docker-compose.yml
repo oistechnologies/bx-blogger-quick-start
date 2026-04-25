@@ -1,0 +1,105 @@
+# =============================================================================
+# bx-Blogger quick-start — site deployment compose
+#
+# Pattern: product-as-image, site-as-deploy-config.
+#   The product lives at ghcr.io/oistechnologies/bx-blogger, built + published
+#   by the product repo's CI. This site repo pins a specific RELEASE_TAG via
+#   `.env` and carries only operational config (env, volumes, proxy network,
+#   deploy workflow).
+#
+# Reverse proxy:
+#   By default this stack does NOT publish ports to the host — it expects to
+#   be reached over a shared Docker network by an Nginx Proxy Manager (NPM)
+#   instance running on the same host. To run without NPM and publish the
+#   app port directly, see the "Direct port publish" comment block on the
+#   `app` service below.
+#
+# Layout on the deploy host (after first `up -d`):
+#   /CONTAINERS/your-site/             ← whatever DEPLOY_DIR you choose
+#     ├── docker-compose.yml           (synced from this repo by deploy CI)
+#     ├── .env                         (operator-managed, NEVER in git)
+#     ├── media/                       (bind-mount, only used when CBFS is Local)
+#     └── og/                          (bind-mount, generated OG cards)
+#
+# First-deploy and configuration details: README.md.
+# =============================================================================
+
+services:
+  app:
+    image: ghcr.io/oistechnologies/bx-blogger:${RELEASE_TAG:-latest}
+    container_name: ${COMPOSE_PROJECT_NAME:-bx-blogger}-app
+    env_file: .env
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      TZ: ${APP_TIMEZONE:-UTC}
+    volumes:
+      # Database backups — written by the nightly BackupDatabaseJob inside
+      # the container. Named volume so it survives image pulls.
+      - backup-data:/var/backups/bx-blogger
+      # User-uploaded media + OG images. Only meaningful when the cbfs
+      # `media` / `og` disks are Local-backed (S3_BUCKET_MEDIA blank in
+      # `.env`). When `.env` configures S3, these directories sit empty.
+      - ${MEDIA_HOST_PATH:-./media}:/app/includes/public/media
+      - ${OG_HOST_PATH:-./og}:/app/includes/public/og
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - bx-blogger
+      - proxy
+
+    # -------------------------------------------------------------------------
+    # Direct port publish (uncomment if you don't run NPM on this host).
+    # Also remove the `proxy` network membership above and the `proxy:`
+    # block at the bottom of this file. The app listens on 8080 inside
+    # the container; publish it to whatever host port you want.
+    # -------------------------------------------------------------------------
+    # ports:
+    #   - "${APP_HTTP_PORT:-8080}:8080"
+
+  mysql:
+    image: mysql:8.4
+    container_name: ${COMPOSE_PROJECT_NAME:-bx-blogger}-mysql
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE}
+      MYSQL_USER: ${DB_USERNAME}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      TZ: ${APP_TIMEZONE:-UTC}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: [ "CMD", "mysqladmin", "ping", "-h", "localhost" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - bx-blogger
+
+volumes:
+  mysql-data:
+    name: ${COMPOSE_PROJECT_NAME:-bx-blogger}-mysql
+  backup-data:
+    name: ${COMPOSE_PROJECT_NAME:-bx-blogger}-backups
+
+networks:
+  # Internal network — only the app and mysql services need to talk to
+  # each other; nothing outside this stack should hit either container
+  # directly.
+  bx-blogger:
+    driver: bridge
+
+  # External shared network with Nginx Proxy Manager. Set PROXY_NETWORK
+  # in `.env` to the network NPM exposes (commonly `npm_default`).
+  # Find yours: `docker network ls | grep -i nginx`
+  #
+  # If you're publishing ports directly (see the comment under `app:`),
+  # delete this whole `proxy:` block and remove `- proxy` from the
+  # app service's `networks:` list above.
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-npm_default}

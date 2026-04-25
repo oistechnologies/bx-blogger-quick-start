@@ -1,0 +1,44 @@
+# =============================================================================
+# bx-Blogger quick-start — gitignore
+#
+# This repo holds deploy config only — never the .env, never the persistent
+# user content the running container creates. Anything below is either a
+# secret, an editor artifact, or container-managed state that should live
+# only on the deploy host.
+# =============================================================================
+
+# Real env file — operator-managed on the deploy host, NEVER committed.
+# Rotate secrets in place. .env.example is the safe template.
+.env
+.env.local
+.env.*.local
+
+# Container-managed persistent content — bind-mounted into the running
+# stack from the deploy host. Files in here are written by the container
+# user, not source-controlled. Keeping them out of the repo also keeps
+# the deploy workflow's `rsync --delete` from trying to remove them
+# (and failing on Permission denied for container-owned files).
+/media/
+/og/
+
+# macOS noise
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor scratch
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs / backups generated on the deploy host — never in the repo
+*.log
+backups/
+
+# Claude Code workspace (only matters if you use it; harmless either way)
+.claude/
+
+# Direnv local overrides, if you use them
+.envrc
